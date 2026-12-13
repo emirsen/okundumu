@@ -8,12 +8,16 @@ const state = {
 };
 const CONTACT_FORM_ENDPOINT = 'https://formspree.io/f/mnjbzldo';
 
-// Ramadan 2026 Settings
-const RAMADAN_2026 = {
-    start: '2026-02-18', // Ramadan 1
-    end: '2026-03-19',   // Ramadan 30
-    year: 2026
+// Türkiye'deki Ramazan tarihleri (Diyanet 2027 Dini Günler Listesi):
+// https://vakithesaplama.diyanet.gov.tr/icerik.php?icerik=154
+const RAMADAN_SEASON = {
+    start: '2027-02-08',
+    end: '2027-03-08'
 };
+const ramadanDateFormatter = new Intl.DateTimeFormat('tr-TR', {
+    timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric'
+});
+let ramadanRequestId = 0;
 
 // DOM Elements
 const themeToggle = document.getElementById('theme-toggle');
@@ -43,6 +47,7 @@ const prayerOrder = ['Fajr', 'Sunrise', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
 // Initialization
 document.addEventListener('DOMContentLoaded', () => {
     applyTheme(state.currentTheme);
+    document.getElementById('imsakiye-year').textContent = RAMADAN_SEASON.start.slice(0, 4);
     // populateProvinceDropdown(); // Removed
 
     updateDashboardUI(); // Ensure UI runs once to show empty state if needed
@@ -222,6 +227,7 @@ async function addCityToDashboard(cityName) {
 }
 
 async function loadRamadanCalendar(cityName) {
+    const requestId = ++ramadanRequestId;
     const grid = document.getElementById('ramadan-grid');
     const cityTitle = document.getElementById('imsakiye-city');
 
@@ -230,52 +236,66 @@ async function loadRamadanCalendar(cityName) {
     grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; padding: 2rem;">Ramazan verileri yükleniyor...</div>';
 
     try {
-        // Fetch Feb and March 2026
-        const [febData, marchData] = await Promise.all([
-            fetchMonthlyPrayerTimes(cityName, 2, 2026),
-            fetchMonthlyPrayerTimes(cityName, 3, 2026)
-        ]);
+        const dates = getRamadanDateKeys();
+        const months = [...new Set(dates.map(date => date.slice(0, 7)))];
+        const data = await Promise.all(months.map(monthKey => {
+            const [year, month] = monthKey.split('-').map(Number);
+            return fetchMonthlyPrayerTimes(cityName, month, year);
+        }));
+        if (requestId !== ramadanRequestId) return;
 
-        if (febData && marchData) {
-            const allDays = [...febData, ...marchData];
-            const ramadanDays = filterRamadanDays(allDays);
-            renderRamadanGrid(ramadanDays);
+        const byDate = new Map();
+        for (const day of data.flat()) {
+            const match = /^(\d{2})-(\d{2})-(\d{4})$/.exec(day?.date?.gregorian?.date ?? '');
+            if (match) byDate.set(`${match[3]}-${match[2]}-${match[1]}`, day);
         }
+
+        const days = dates.map(date => byDate.get(date));
+        const fields = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+        if (days.some(day => !fields.every(field =>
+            /^(?:[01]\d|2[0-3]):[0-5]\d(?: \(\S+\))?$/.test(day?.timings?.[field] ?? '')
+        ))) {
+            throw new Error('Eksik veya geçersiz imsakiye verisi');
+        }
+
+        renderRamadanGrid(days);
     } catch (error) {
-        grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; padding: 2rem; color: #e74c3c;">Ramazan takvimi yüklenemedi.</div>';
+        if (requestId !== ramadanRequestId) return;
+        console.error('Ramazan takvimi:', error);
+        grid.innerHTML = '<div role="status" style="grid-column: 1/-1; text-align: center; padding: 2rem; color: #e74c3c;">Ramazan takvimi yüklenemedi. Lütfen sayfayı yenileyip tekrar deneyin.</div>';
     }
 }
 
-function filterRamadanDays(allDays) {
-    const start = new Date(RAMADAN_2026.start);
-    const end = new Date(RAMADAN_2026.end);
-
-    return allDays.filter(day => {
-        const [d, m, y] = day.date.gregorian.date.split('-').map(Number);
-        const dayDate = new Date(y, m - 1, d);
-        return dayDate >= start && dayDate <= end;
-    }).slice(0, 30); // Ensure exactly 30 days
+function getRamadanDateKeys() {
+    // Takvim günü bir saat dilimine ait an değildir. UTC yalnızca gün artırmak için kullanılır.
+    const date = new Date(`${RAMADAN_SEASON.start}T00:00:00Z`);
+    const end = new Date(`${RAMADAN_SEASON.end}T00:00:00Z`);
+    const dates = [];
+    while (date <= end) {
+        dates.push(date.toISOString().slice(0, 10));
+        date.setUTCDate(date.getUTCDate() + 1);
+    }
+    return dates;
 }
 
 async function fetchMonthlyPrayerTimes(city, month, year) {
-    try {
-        const response = await fetch(`https://api.aladhan.com/v1/calendarByCity?city=${city}&country=Turkey&method=13&month=${month}&year=${year}`);
-        const json = await response.json();
-        if (json.code === 200) {
-            return json.data;
-        }
-        return null;
-    } catch (error) {
-        console.error('API Error:', error);
-        return null;
+    const params = new URLSearchParams({
+        city, country: 'Turkey', method: '13', month: String(month), year: String(year)
+    });
+    const response = await fetch(`https://api.aladhan.com/v1/calendarByCity?${params}`);
+    if (!response.ok) throw new Error(`AlAdhan HTTP ${response.status}`);
+    const json = await response.json();
+    if (json.code !== 200 || !Array.isArray(json.data)) {
+        throw new Error('AlAdhan aylık takvim verisi dönmedi');
     }
+    return json.data;
 }
 
 function renderRamadanGrid(ramadanDays) {
     const grid = document.getElementById('ramadan-grid');
     grid.innerHTML = '';
 
-    const today = new Date().toLocaleDateString('tr-TR');
+    const today = ramadanDateFormatter.format(new Date()).replace(/\./g, '/');
 
     ramadanDays.forEach((day, index) => {
         const ramadanDay = index + 1;
